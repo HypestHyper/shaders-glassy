@@ -9,6 +9,9 @@ import { getToken } from "./artworkToken";
 const NOT_FOUND_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 const ALLOWED_VIDEO_HOSTS = new Set(["mvod.itunes.apple.com"]);
 
+const STILL_PROPERTY = "--bls-animated-cover";
+const STILL_SIZE_PX = 720;
+
 const storage = new Storage({ area: "local" });
 
 const MIGRATION_FLAG_KEY = "animatedArtMigrationV2Complete";
@@ -352,6 +355,7 @@ function createVideoElement(videoUrl: string): HTMLVideoElement {
     "canplay",
     () => {
       video.style.opacity = "1";
+      publishStill(video);
     },
     { once: true }
   );
@@ -361,11 +365,49 @@ function createVideoElement(videoUrl: string): HTMLVideoElement {
   return video;
 }
 
-// Artwork of the current song, kept to restore it after YouTube Music rebuilds the player.
-let currentArtworkUrl: string | null = null;
+// Video of the current song, kept to put it back after YouTube Music rebuilds the player.
+let currentArtVideo: HTMLVideoElement | null = null;
+let stillUrl: string | null = null;
+
+// A still of the animated cover for themes, so that thumbnails and backgrounds can match it.
+function publishStill(video: HTMLVideoElement): void {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = STILL_SIZE_PX;
+  try {
+    canvas.getContext("2d")?.drawImage(video, 0, 0, STILL_SIZE_PX, STILL_SIZE_PX);
+    canvas.toBlob(
+      blob => {
+        // Not before the video has faded in over the static cover
+        setTimeout(() => {
+          if (!blob || video !== currentArtVideo) return;
+          clearStill();
+          stillUrl = URL.createObjectURL(blob);
+          document.documentElement.style.setProperty(STILL_PROPERTY, `url("${stillUrl}")`);
+        }, 550);
+      },
+      "image/jpeg",
+      0.9
+    );
+  } catch (error) {
+    logger.log("Animated art: no still", error);
+  }
+}
+
+function clearStill(): void {
+  document.documentElement.style.removeProperty(STILL_PROPERTY);
+  if (stillUrl) URL.revokeObjectURL(stillUrl);
+  stillUrl = null;
+}
+
+function restoreAnimatedArt(): void {
+  const thumbnail = document.getElementById("thumbnail");
+  if (!thumbnail || !currentArtVideo) return;
+  thumbnail.style.isolation = "isolate";
+  thumbnail.appendChild(currentArtVideo);
+  currentArtVideo.play().catch(error => logger.log("Animated art: could not resume", error));
+}
 
 function injectAnimatedArt(videoUrl: string): void {
-  currentArtworkUrl = videoUrl;
   const thumbnail = document.querySelector("#thumbnail") as HTMLElement | null;
   if (!thumbnail) {
     logger.log("Animated art: #thumbnail not found");
@@ -379,6 +421,7 @@ function injectAnimatedArt(videoUrl: string): void {
 
   thumbnail.style.isolation = "isolate";
   const video = createVideoElement(videoUrl);
+  currentArtVideo = video;
 
   // Video→Video crossfade: Nếu đang có dummy (video cũ),
   // chờ video mới canplay rồi fade-out dummy.
@@ -471,7 +514,8 @@ function holdCurrentVideoAsDummy(): void {
 }
 
 function removeAnimatedArt(): void {
-  currentArtworkUrl = null;
+  currentArtVideo = null;
+  clearStill();
   const video = getVideoElement();
   if (!video) return;
 
@@ -540,13 +584,14 @@ function handlePlayerTime(event: Event): void {
     // KHÔNG gọi removeAnimatedArt() ở đây — sẽ lộ thumbnail bên dưới.
     holdCurrentVideoAsDummy();
     lastProcessedVideoId = null;
-    currentArtworkUrl = null;
+    currentArtVideo = null;
+    clearStill();
   }
 
   currentPlayerData = { videoId, song, artist, duration };
 
   // Crossing the 616px mobile breakpoint replaces the player element, and the video with it.
-  if (currentArtworkUrl && !getVideoElement()) injectAnimatedArt(currentArtworkUrl);
+  if (!getVideoElement()) restoreAnimatedArt();
 
   tryFetchArtwork();
 }
